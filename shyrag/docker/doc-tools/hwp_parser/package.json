@@ -1,0 +1,9 @@
+{
+  "name": "shyrag-hwp-parser",
+  "version": "1.0.0",
+  "private": true,
+  "description": "HWP 파싱 도구(hwp_parse.mjs). 설치: npm ci",
+  "dependencies": {
+    "kordoc": "4.24.1"
+  }
+}

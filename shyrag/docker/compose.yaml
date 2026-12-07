@@ -1,0 +1,202 @@
+name: shyrag
+
+x-vllm-common: &vllm-common
+  image: vllm/vllm-openai:v0.32.0@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34
+  entrypoint: ["vllm", "serve"]
+  ipc: host
+  environment:
+    TZ: ${TZ:-UTC}
+    HF_HUB_OFFLINE: "1"
+  volumes:
+    - ${RAG_MODELS_MOUNT:-shyrag_models}:/models:ro
+  networks:
+    - shyrag-net
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: ["${RAG_GPU_ID:-0}"]
+            capabilities: [gpu]
+  restart: on-failure:3
+
+services:
+  doc-tools:
+    profiles: ["tools", "all"]
+    init: true
+    build:
+      context: ./doc-tools
+      dockerfile: Dockerfile
+    image: shyrag-doc-tools:0.1.0
+    platform: linux/amd64
+    container_name: shyrag-doc-tools
+    ports:
+      - "127.0.0.1:8005:8005"
+    networks:
+      - shyrag-net
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  model-fetch:
+    profiles: ["models", "embed", "rerank", "parse", "all"]
+    image: vllm/vllm-openai:v0.32.0@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34
+    container_name: shyrag-model-fetch
+    environment:
+      RAG_FETCH_MODELS: "${RAG_FETCH_MODELS:-embed,rerank,parse}"
+      RAG_SKIP_FETCH: "${RAG_SKIP_FETCH:-0}"
+    entrypoint: ["python3", "-c"]
+    command:
+      - |
+        import os
+        from concurrent.futures import ThreadPoolExecutor
+        from huggingface_hub import snapshot_download
+
+        if os.environ.get("RAG_SKIP_FETCH") == "1":
+            print("skip model-fetch (RAG_SKIP_FETCH=1)", flush=True)
+            raise SystemExit(0)
+
+        CATALOG = {
+            "embed": dict(
+                repo_id="nlpai-lab/KURE-v3",
+                revision="c74871cd57f3377c8b7c3ed9f4ac0fff22a898a3",
+                local_dir="/models/kure-v3",
+            ),
+            "rerank": dict(
+                repo_id="nlpai-lab/KURE-Reranker-nano",
+                revision="8514b9e113f3b27c441ed9c2b50f81d80388b2fd",
+                local_dir="/models/kure-reranker-nano",
+            ),
+            "parse": dict(
+                repo_id="nvidia/Nemotron-3.5-Parse",
+                revision="4035ffb1d8f8bafcdb867dfaf6f7514f101464f9",
+                local_dir="/models/nemotron-3.5-parse",
+                ignore_patterns=["reference/**", "tests/**"],
+            ),
+        }
+        want = [x.strip() for x in os.environ.get("RAG_FETCH_MODELS", "embed,rerank,parse").split(",") if x.strip()]
+        jobs = [CATALOG[k] for k in want if k in CATALOG]
+        def fetch(job):
+            path = snapshot_download(**job)
+            marker = os.path.join(job["local_dir"], f".rag-ready-{job['revision']}")
+            with open(marker, "w", encoding="utf-8") as mf:
+                mf.write(job["revision"] + "\n")
+            print("ready:", job["repo_id"], job["revision"], "->", path, flush=True)
+        if jobs:
+            with ThreadPoolExecutor(len(jobs)) as pool:
+                list(pool.map(fetch, jobs))
+    volumes:
+      - ${RAG_MODELS_MOUNT:-shyrag_models}:/models
+    networks:
+      - shyrag-net
+    restart: "no"
+
+  vllm-embed:
+    <<: *vllm-common
+    profiles: ["models", "embed", "all"]
+    container_name: shyrag-vllm-embed
+    command:
+      - /models/kure-v3
+      - --served-model-name=kure-v3
+      - --port=8002
+      - --runner=pooling
+      - --convert=embed
+      - --max-model-len=8192
+      - --gpu-memory-utilization=${RAG_EMBED_GPU_UTIL:-0.08}
+    ports:
+      - "127.0.0.1:8002:8002"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5m
+    depends_on:
+      model-fetch:
+        condition: service_completed_successfully
+        required: false
+
+  vllm-rerank:
+    <<: *vllm-common
+    profiles: ["models", "rerank", "all"]
+    container_name: shyrag-vllm-rerank
+    command:
+      - /models/kure-reranker-nano
+      - --served-model-name=kure-reranker-nano
+      - --port=8003
+      - --runner=pooling
+      - --dtype=bfloat16
+      - --gpu-memory-utilization=${RAG_RERANK_GPU_UTIL:-0.04}
+    ports:
+      - "127.0.0.1:8003:8003"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5m
+    depends_on:
+      model-fetch:
+        condition: service_completed_successfully
+        required: false
+      vllm-embed:
+        condition: service_healthy
+        required: false
+
+  vllm-parse:
+    <<: *vllm-common
+    profiles: ["models", "parse", "all"]
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM vllm/vllm-openai:v0.26.0@sha256:ffb2d59b1c059a5bd8d781320c9f5189de8293693b7d95da54befddaa54abf52
+        RUN python3 -c "from huggingface_hub import snapshot_download; snapshot_download('nvidia/Nemotron-3.5-Parse', revision='4035ffb1d8f8bafcdb867dfaf6f7514f101464f9', local_dir='/tmp/nemotron-package', allow_patterns=['pyproject.toml', '*.md', 'LICENSE', '*.py', 'nemotron_parse/**', 'vllm_tied_patch/**'])"
+        RUN python3 -m venv /opt/nemotron-parse-venv
+        ENV PATH="/opt/nemotron-parse-venv/bin:$${PATH}" \
+            VIRTUAL_ENV="/opt/nemotron-parse-venv" \
+            PYTHONPATH=""
+        RUN python3 -m pip install --no-cache-dir "/tmp/nemotron-package[vllm,client]" "vllm==0.26.0" \
+         && python3 -m pip check \
+         && rm -rf /tmp/nemotron-package
+    image: shyrag/vllm-nemotron-parse:v0.26.0-4035ffb
+    container_name: shyrag-vllm-parse
+    command:
+      - /models/nemotron-3.5-parse
+      - --served-model-name=nemotron-parse
+      - --port=8004
+      - --trust-remote-code
+      - --dtype=bfloat16
+      - --max-model-len=16384
+      - --max-num-seqs=32
+      - --max-num-batched-tokens=16384
+      - --no-enable-prefix-caching
+      - --limit-mm-per-prompt={"image":1}
+      - --chat-template=/models/nemotron-3.5-parse/chat_template.jinja
+      - --gpu-memory-utilization=${RAG_PARSE_GPU_UTIL:-0.10}
+    ports:
+      - "127.0.0.1:8004:8004"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10m
+    depends_on:
+      model-fetch:
+        condition: service_completed_successfully
+        required: false
+      vllm-rerank:
+        condition: service_healthy
+        required: false
+
+networks:
+  shyrag-net:
+    name: shyrag-net
+
+volumes:
+  shyrag_models:
+    name: shyrag_models

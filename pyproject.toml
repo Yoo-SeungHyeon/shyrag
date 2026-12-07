@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "shyrag"
+version = "0.1.0"
+description = "Opinionated lightweight RAG library with bundled Docker Compose runtime (pypdfium2, Nemotron-3.5-Parse, rhwp/kordoc, LibreOffice, KURE-v3, KURE-Reranker-nano)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pypdfium2>=5.15.2",
+    "pillow>=11.0.0",
+    "openpyxl>=3.1.5",
+    "xlrd>=2.0.2",
+]
+
+[project.scripts]
+shyrag = "shyrag.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["shyrag"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "needs_docker: Docker 데몬 필요",
+    "needs_tools: doc-tools 컨테이너(8005) 필요",
+    "needs_embed: 임베딩 서버(8002) 필요",
+    "needs_rerank: 리랭크 서버(8003) 필요",
+    "needs_ocr: OCR 서버(8004) 필요",
+]
